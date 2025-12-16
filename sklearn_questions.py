@@ -58,6 +58,7 @@ from sklearn.model_selection import BaseCrossValidator
 
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
+from sklearn.utils.multiclass import type_of_target
 from sklearn.metrics.pairwise import pairwise_distances
 
 
@@ -82,6 +83,20 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        X, y = validate_data(self, X, y)
+        y_type = type_of_target(y)
+        if y_type == "continuous":
+            raise ValueError(
+                "Unknown label type: continuous. "
+                "KNearestNeighbors is a classifier, got a continuous target."
+            )
+        if y_type not in ("binary", "multiclass"):
+            raise ValueError(f"Unknown label type: {y_type}")
+
+        self.classes_ = np.unique(y)
+        self.X_ = X
+        self.y_ = y
+
         return self
 
     def predict(self, X):
@@ -97,7 +112,21 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False)
+
+        y_pred = np.empty(X.shape[0], dtype=self.y_.dtype)
+
+        distances = pairwise_distances(X, self.X_, metric="euclidean")
+
+        index_list = np.argsort(distances, axis=1)[:, :self.n_neighbors]
+
+        labels_list = self.y_[index_list]
+
+        for i in range(labels_list.shape[0]):
+            values, counts = np.unique(labels_list[i], return_counts=True)
+            y_pred[i] = values[np.argmax(counts)]
+
         return y_pred
 
     def score(self, X, y):
@@ -115,7 +144,9 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        y_pred = self.predict(X)
+
+        return float(np.mean(y_pred == y))
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -137,6 +168,16 @@ class MonthlySplit(BaseCrossValidator):
     def __init__(self, time_col='index'):  # noqa: D107
         self.time_col = time_col
 
+    def _get_datetime_index(self, X):
+        """Extract a datetime-like index/series from X."""
+        if self.time_col == "index":
+            time_values = X.index
+        else:
+            time_values = X[self.time_col]
+        if not pd.api.types.is_datetime64_any_dtype(time_values):
+            raise ValueError("time_col must be datetime dtype.")
+        return pd.DatetimeIndex(time_values)
+
     def get_n_splits(self, X, y=None, groups=None):
         """Return the number of splitting iterations in the cross-validator.
 
@@ -155,7 +196,10 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        dt_index = self._get_datetime_index(X)
+        months = dt_index.to_period("M")
+        unique_months = np.array(sorted(pd.unique(months)))
+        return unique_months.shape[0] - 1
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -177,12 +221,15 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
-
-        n_samples = X.shape[0]
         n_splits = self.get_n_splits(X, y, groups)
+        dt_index = self._get_datetime_index(X)
+        months = dt_index.to_period("M")
+        unique_months = np.array(sorted(pd.unique(months)))
         for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
+            train_month = unique_months[i]
+            test_month = unique_months[i + 1]
+            idx_train = np.flatnonzero(months == train_month)
+            idx_test = np.flatnonzero(months == test_month)
             yield (
                 idx_train, idx_test
             )
